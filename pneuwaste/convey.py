@@ -61,6 +61,42 @@ def trim(ctx, cycle, keep):
             ctx.db.execute('DELETE FROM locks WHERE resource=?', (row[0],))
 
 
+def reconcile(ctx, cycle):
+    """封仓周期按操作完成后的真实余额逐项交回设备，并在管内走空时结清站端预留。
+
+    未提交封仓确认的旧周期返回 None，保持原占用方式。互斥组随仍留料的管段
+    逐项保留：组内任一管段仍有本趟物料，整组继续占用。
+    """
+    if not cycle.get('sealed'):
+        return None
+    held_places = {item['place'] for item in ledger.holdings(ctx, 'cycle', ctx.key)
+                   if item['place'] in cycle['path']}
+    retained = [part for part in path_objects(ctx, cycle) if part['id'] in held_places]
+    keep = resources(retained)
+    released = []
+    for row in ctx.db.execute('SELECT resource FROM locks WHERE cycle=? ORDER BY resource', (ctx.key,)).fetchall():
+        if row[0] not in keep:
+            ctx.db.execute('DELETE FROM locks WHERE resource=?', (row[0],))
+            released.append(row[0])
+    reservation_closed = False
+    if not held_places:
+        reservation_closed = ctx.db.execute(
+            'DELETE FROM reservations WHERE cycle=?', (ctx.key,)).rowcount > 0
+    held = [row[0] for row in ctx.db.execute(
+        'SELECT resource FROM locks WHERE cycle=? ORDER BY resource', (ctx.key,)).fetchall()]
+    return {'交回设备': released, '仍占用': held, '留料管段': sorted(held_places),
+            '预留已结清': reservation_closed}
+
+
+def seal(ctx):
+    cycle = ctx.get(ctx.key, '周期')
+    require(cycle['state'] in ('预留', '运行') and not cycle.get('sealed'), '当前周期不可确认停止离仓')
+    evidence = text(ctx.data['evidence'], '封仓确认证据')
+    ctx.update(cycle, sealed=True)
+    result = reconcile(ctx, {**cycle, 'sealed': True})
+    return {'decision': '已封仓：本趟停止离仓，仓内份额留原账', 'seal_evidence': evidence, **result}
+
+
 def start(ctx):
     from .station import allowance
 
@@ -95,6 +131,7 @@ def cycle_item(ctx, cycle):
 
 def release(ctx):
     cycle = ctx.get(ctx.key, '周期')
+    require(not cycle.get('sealed'), '本趟已封仓，停止离仓：仓内份额留原账，可由其他周期取走')
     require(cycle['state'] in ('预留', '运行') and not cycle['resumed'], '当前周期不可离仓释放')
     equipment(ctx, cycle, path_objects(ctx, cycle))
     item = ledger.share(ctx, ctx.data['share'])
@@ -125,7 +162,7 @@ def move(ctx):
     target = next_segment(ctx, cycle, item)
     result = ledger.measured(ctx, item, target, cycle=ctx.key)
     ctx.update(cycle)
-    return result
+    return {**result, '交回': reconcile(ctx, cycle)}
 
 
 def interrupt(ctx):
@@ -178,7 +215,7 @@ def resume(ctx):
     ctx.update(cycle, state='运行', crew=crew, resumed=True, resume_from=item['place'])
     ctx.checkpoint('续送登记后、实物分录前')
     result = ledger.measured(ctx, item, target, cycle=ctx.key)
-    return {**result, 'crew': crew, 'transition': ['暂停', '运行']}
+    return {**result, 'crew': crew, 'transition': ['暂停', '运行'], '交回': reconcile(ctx, cycle)}
 
 
 def finish(ctx):
@@ -192,4 +229,5 @@ def finish(ctx):
 
 
 HANDLERS = {'segment': segment, 'valve': valve, 'fan': fan, 'start': start, 'release': release,
-            'move': move, 'interrupt': interrupt, 'clean': clean, 'resume': resume, 'finish': finish}
+            'move': move, 'seal': seal, 'interrupt': interrupt, 'clean': clean, 'resume': resume,
+            'finish': finish}

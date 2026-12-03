@@ -86,7 +86,9 @@ def arrive(ctx):
     result = ledger.measured(ctx, item, place, state=state)
     ctx.db.execute('UPDATE reservations SET liters=max(0,liters-?) WHERE cycle=?', (liters, ctx.key))
     ctx.update(cycle)
-    return {**result, 'accepted_normal': reason is None, 'reason': reason, 'receipt': receipt}
+    from . import convey
+    return {**result, 'accepted_normal': reason is None, 'reason': reason, 'receipt': receipt,
+            '交回': convey.reconcile(ctx, cycle)}
 
 
 def place_pending(ctx):
