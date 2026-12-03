@@ -7,7 +7,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 RULE = 1
-TABLES = ('events', 'objects', 'holdings', 'movements', 'locks', 'reservations')
+TABLES = ('events', 'objects', 'holdings', 'movements', 'locks', 'reservations',
+          'assessment_targets', 'assessment_steps')
 
 
 def encode(value):

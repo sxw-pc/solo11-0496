@@ -1,7 +1,24 @@
-"""中央站接收、压实、换箱和封存称重更正。"""
+"""中央站接收、压实、换箱、封存称重更正与隔离转位。"""
 
 from . import ledger
 from .store import instant, integer, require, text
+
+ORDER_INACTIVE = ('已驳回', '已完成')
+
+
+def category_of(ctx, item):
+    batch = ctx.get(item['batch'], '批次')
+    return batch['original_category'] or batch['category']
+
+
+def pending_shares(ctx, category):
+    return [item for item in ledger.holdings(ctx, 'place', ledger.PENDING)
+            if category_of(ctx, item) == category]
+
+
+def blocked_pending(ctx, category):
+    """还有待转份额的类别不能恢复输送；办结转位单只登记，不提前放行。"""
+    return bool(pending_shares(ctx, category))
 
 
 def separator(ctx):
@@ -34,10 +51,7 @@ def reserved(ctx, stage_id, except_cycle=None):
 
 
 def allowance(ctx, target):
-    pending = ledger.holdings(ctx, 'place', ledger.PENDING)
-    blocked = any(ctx.get(item['batch'], '批次')['original_category'] == target['category'] or
-                  ctx.get(item['batch'], '批次')['category'] == target['category'] for item in pending)
-    if blocked or active(ctx, target['category']) is None:
+    if blocked_pending(ctx, target['category']) or active(ctx, target['category']) is None:
         return 0
     return max(0, target['capacity'] - ledger.used(ctx, target['id']) - reserved(ctx, target['id']))
 
@@ -49,12 +63,118 @@ def isolation_place(ctx, liters):
     return ledger.PENDING
 
 
-def isolate(ctx, item, output, state, scope):
-    place = isolation_place(ctx, item['liters'])
-    return ledger.transfer(ctx, item, place, key=output, grams=item['grams'], liters=item['liters'],
-                           received_liters=item['liters'], state=state, scope=scope)
+def active_targets(ctx, category):
+    return [order for order in ctx.all('转位单')
+            if order['state'] not in ORDER_INACTIVE and order['category'] == category]
 
 
+def step_used(ctx, stage_id, except_order=None):
+    """已列入未办结转位单、尚未执行的目标位占用。"""
+    return ctx.db.execute(
+        'SELECT coalesce(sum(s.liters),0) FROM assessment_steps s '
+        'JOIN objects o ON o.id=s.order_id WHERE s.target=? AND s.done_event IS NULL '
+        'AND o.id<>? AND o.state NOT IN ('已驳回','已完成')',
+        (stage_id, except_order or '')).fetchone()[0]
+
+
+def movable(ctx, ignore=None):
+    """可搬动的整份实物：隔离位内的整份，或列为目标且未执行的待转份额。"""
+    live = {item['id'] for item in ledger.holdings(ctx, 'place', ledger.PENDING)}
+    moving = set()
+    for order in ctx.all('转位单'):
+        if order['state'] in ORDER_INACTIVE:
+            continue
+        moving.update(row[1] for row in order['targets'].items())
+    moving = set(moving) & live
+    goods = {}
+    for item in ledger.holdings(ctx, 'place', ledger.PENDING):
+        if item['id'] in moving:
+            goods[item['id']] = '待转'
+    for target in ctx.all('暂存位'):
+        if target['mode'] != '隔离' or target['id'] == ignore:
+            continue
+        for item in ledger.holdings(ctx, 'place', target['id']):
+            goods[item['id']] = '隔离'
+    return goods
+
+
+def plan(ctx, targets, ignore=None):
+    """按现场位置拟出逐步顺序；每步先有可放整份的目的位，再释放原位。"""
+    live = {}
+    for row in ctx.db.execute('SELECT * FROM holdings WHERE grams>0 ORDER BY id'):
+        live[row['id']] = dict(row)
+    spaces = {}
+    for target in ctx.all('暂存位'):
+        if target['id'] == ignore:
+            spaces[target['id']] = {'capacity': target['capacity'], 'used': 0, 'steps': 0}
+        elif target['mode'] == '隔离':
+            spaces[target['id']] = {'capacity': target['capacity'], 'used': ledger.used(ctx, target['id']),
+                                    'steps': step_used(ctx, target['id'], ignore)}
+    hold = {}
+    for share_id, item in live.items():
+        place = item['place']
+        if share_id in targets or place in spaces:
+            hold[share_id] = item['liters'] if share_id not in targets else live[share_id]['liters']
+
+    def free(place):
+        box = spaces[place]
+        return box['capacity'] - box['used'] - box['steps']
+
+    def compacted(place):
+        return spaces[place]['used'] - sum(hold.get(share, 0) for share, item in live.items()
+                                           if item['place'] == place)
+
+    steps = []
+    stuck = set()
+    while True:
+        moved = False
+        for share_id in sorted(targets):
+            if share_id in stuck or share_id not in hold:
+                continue
+            item = live[share_id]
+            target_list = targets[share_id]
+            if item['place'] == ledger.PENDING or item['place'] == ignore:
+                options = [place for place in target_list if free(place) >= item['liters']]
+                if not options:
+                    continue
+                place = min(options, key=lambda p: (-free(p), p))
+                spaces[place]['used'] += item['liters']
+            else:
+                options = [place for place in target_list if place in spaces and free(place) >= item['liters']]
+                if not options:
+                    continue
+                place = min(options, key=lambda p: (-free(p), p))
+                spaces[item['place']]['used'] -= item['liters']
+                spaces[place]['used'] += item['liters']
+                spaces[place]['steps'] = spaces.get(place, spaces[place])
+                spaces[place]['steps'] = spaces[place].get('steps', 0)
+            steps.append({'share': share_id, 'source': item['place'], 'target': place})
+            item['place'] = place
+            moved = True
+            break
+        if moved:
+            continue
+        for share_id in sorted(targets):
+            if share_id in hold:
+                continue
+            item = live.get(share_id, {'place': None, 'liters': 0})
+            if item['place'] is None or item['place'] in (ledger.PENDING, ignore):
+                continue
+            if item['place'] not in spaces:
+                continue
+            options = [place for place in targets[share_id] if place in spaces and free(place) >= item['liters']]
+            if not options:
+                continue
+            place = min(options, key=lambda p: (-free(p), p))
+            spaces[item['place']]['used'] -= item['liters']
+            spaces[place]['used'] += item['liters']
+            steps.append({'share': share_id, 'source': item['place'], 'target': place})
+            item['place'] = place
+            moved = True
+            break
+        if not moved:
+            break
+    return steps
 def arrive(ctx):
     cycle = ctx.get(ctx.key, '周期')
     require(cycle['state'] == '运行', '周期未运行')

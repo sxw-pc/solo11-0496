@@ -59,3 +59,21 @@ CREATE TABLE reservations (
     stage TEXT NOT NULL REFERENCES objects(id),
     liters INTEGER NOT NULL CHECK(liters >= 0)
 );
+CREATE TABLE assessment_targets (
+    order_id TEXT NOT NULL REFERENCES objects(id),
+    share TEXT NOT NULL,
+    target TEXT NOT NULL REFERENCES objects(id),
+    PRIMARY KEY (order_id, share, target)
+);
+CREATE TABLE assessment_steps (
+    seq INTEGER PRIMARY KEY,
+    order_id TEXT NOT NULL REFERENCES objects(id),
+    ordinal INTEGER NOT NULL,
+    share TEXT NOT NULL,
+    source TEXT NOT NULL,
+    target TEXT NOT NULL REFERENCES objects(id),
+    grams INTEGER NOT NULL CHECK(grams >= 0),
+    liters INTEGER NOT NULL CHECK(liters >= 0),
+    done_event TEXT REFERENCES events(id),
+    UNIQUE (order_id, ordinal)
+);
