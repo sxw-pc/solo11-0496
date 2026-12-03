@@ -331,6 +331,194 @@ class Operations(unittest.TestCase):
             self.assertConserved(snapshot)
             self.assertTrue(store.audit()['ok'])
 
+    def test_batch_settlement_group_scope_and_next_shift_proof(self):
+        def ts(hour, minute):
+            return f'2026-04-12T{hour:02d}:{minute:02d}:00+08:00'
+
+        versions = {}
+        with Store(self.path) as store:
+            def apply(id, kind, obj, at, ok=True, generation=1, **data):
+                receipt = store.apply({'id': id, 'kind': kind, 'object': obj, 'generation': generation,
+                                       'expect': versions.get(obj, 0), 'at': at, 'data': data})
+                self.assertEqual(receipt['ok'], ok, receipt)
+                if ok:
+                    versions[obj] = receipt['version']
+                return receipt
+
+            apply('设施-分离', 'separator', '分离器', ts(8, 0), name='青苇模拟站')
+            apply('设施-压实', 'press', '压实机', ts(8, 0), separator='分离器')
+            apply('设施-隔离', 'stage', '隔离位', ts(8, 0), separator='分离器', mode='隔离', capacity=5)
+            apply('设施-仓', 'bunker', '仓', ts(8, 0), category='纸类', capacity=10)
+            apply('设施-口', 'port', '口', ts(8, 0), bunker='仓', opening='投料到位')
+            apply('设施-段1', 'segment', '段1', ts(8, 0), origin='仓', target='节点',
+                  group='阀组1', expected='开启', actual='开启')
+            apply('设施-段2', 'segment', '段2', ts(8, 0), origin='节点', target='分离器',
+                  group='阀组2', expected='开启', actual='开启')
+            apply('设施-风机', 'fan', '风机', ts(8, 0), state='就绪')
+            apply('设施-暂存', 'stage', '暂存', ts(8, 0), separator='分离器', mode='正常',
+                  category='纸类', capacity=20)
+            apply('设施-箱甲', 'container', '箱甲', ts(8, 0), category='纸类', capacity=4)
+
+            def batch(tag, grams, box, hour, minute, box_generation=1):
+                def at(offset):
+                    return ts(hour, minute + offset)
+                apply(f'投{tag}', 'deposit', f'批{tag}', at(0), port='口', category='纸类',
+                      output=f'仓份{tag}', grams=grams, liters=8)
+                apply(f'门{tag}', 'door', '口', at(1), opening='释放到位')
+                apply(f'启{tag}', 'start', f'周期{tag}', at(2), bunker='仓', path=['段1', '段2'],
+                      stage='暂存', fan='风机', crew='松组', reserve=8)
+                apply(f'放{tag}', 'release', f'周期{tag}', at(3), evidence=f'实测-放{tag}',
+                      share=f'仓份{tag}', output=f'管份{tag}', batch=f'批{tag}', grams=grams,
+                      source_liters=8, liters=8)
+                apply(f'过{tag}', 'move', f'周期{tag}', at(4), evidence=f'实测-过{tag}',
+                      share=f'管份{tag}', output=f'末份{tag}', batch=f'批{tag}', grams=grams,
+                      source_liters=8, liters=8, target='段2')
+                apply(f'到{tag}', 'arrive', f'周期{tag}', at(5), evidence=f'实测-到{tag}',
+                      share=f'末份{tag}', output=f'站份{tag}', batch=f'批{tag}', grams=grams,
+                      source_liters=8, liters=6, separator='分离器', category='纸类',
+                      receipt=f'接收{tag}')
+                apply(f'结{tag}', 'finish', f'周期{tag}', at(6))
+                apply(f'压{tag}', 'compact', '压实机', at(7), share=f'站份{tag}',
+                      record=f'压记{tag}', success=True, liters=4, evidence=f'实测-压{tag}')
+                apply(f'装{tag}', 'load', box, at(8), share=f'站份{tag}', output=f'箱份{tag}',
+                      batch=f'批{tag}', liters=4, evidence=f'实测-装{tag}',
+                      generation=box_generation)
+                apply(f'门{tag}回', 'door', '口', at(8), opening='投料到位')
+
+            def swap(old, new, hour, minute, old_generation=1):
+                receipt = apply(f'换{old}', 'swap', old, ts(hour, minute), new=new,
+                                generation=old_generation)
+                versions[new] = 1
+                return receipt
+
+            # 用正常装箱和换箱造出各代封存基准。
+            batch('甲', 100, '箱甲', 8, 1)
+            sealed = swap('箱甲', '箱乙', 8, 10)['sealed']
+            self.assertEqual((sealed['grams'], sealed['ledger_grams']), (100, 100))
+            batch('乙', 98, '箱乙', 8, 11, 2)
+            weighed = apply('称乙', 'weigh', '称乙', ts(8, 19), category='纸类', container='箱乙',
+                            container_generation=2, measured_at=ts(8, 19), grams=100,
+                            responsible='值班甲', evidence='称重条-乙')
+            self.assertEqual(weighed['state'], '在用称重')
+            sealed = swap('箱乙', '箱丙', 8, 20, 2)['sealed']
+            self.assertEqual((sealed['grams'], sealed['ledger_grams']), (100, 98))
+            self.assertEqual(sealed['known_weights'], ['称乙'])
+            batch('丙', 90, '箱丙', 8, 21, 3)
+            sealed = swap('箱丙', '箱丁', 8, 30, 3)['sealed']
+            self.assertEqual((sealed['grams'], sealed['ledger_grams']), (90, 90))
+            batch('丁', 100, '箱丁', 8, 31, 4)
+            self.assertEqual(swap('箱丁', '箱戊', 8, 40, 4)['sealed']['grams'], 100)
+            batch('戊', 120, '箱戊', 8, 41, 5)
+            self.assertEqual(swap('箱戊', '箱己', 8, 50, 5)['sealed']['grams'], 120)
+            batch('己', 60, '箱己', 8, 51, 6)
+            swap('箱己', '箱庚', 9, 0, 6)
+
+            def ticket(number, hour, minute, grams):
+                return {'number': number, 'category': '纸类', 'measured_at': ts(hour, minute),
+                        'grams': grams, 'evidence': f'磅单-{number}'}
+
+            # 三代箱一轮复秤：交界两张票占满甲、乙，95 克只能归丙。
+            first = apply('结-轮1', 'settle', '轮-甲乙丙', ts(9, 1),
+                          tickets=[ticket('票-110', 8, 10, 110), ticket('票-120', 8, 10, 120),
+                                   ticket('票-95', 8, 20, 95)])
+            self.assertEqual(first['state'], '办结')
+            self.assertEqual(first['pending'], [])
+            self.assertEqual(first['booked_total'], 35)
+            self.assertEqual(first['bookings'], [
+                {'booking': '轮-甲乙丙/入账1', 'scope': '组', 'tickets': ['票-110', '票-120'],
+                 'boxes': ['箱甲', '箱乙'], 'grams': 30},
+                {'booking': '轮-甲乙丙/入账2', 'scope': '箱', 'tickets': ['票-95'],
+                 'boxes': ['箱丙'], 'grams': 5}])
+            # 基准 100 与 120 的相邻两代试一张 110 克交界票：±10 皆可能，按组也无净额可入。
+            second = apply('结-轮2', 'settle', '轮-交界', ts(9, 2),
+                           tickets=[ticket('票-交界', 8, 40, 110)])
+            self.assertEqual((second['state'], second['pending'], second['booked_total']),
+                             ('在办', ['票-交界'], 0))
+            clash = apply('结-轮重', 'settle', '轮-重', ts(9, 3), ok=False,
+                          tickets=[ticket('票-重1', 9, 0, 70), ticket('票-重2', 9, 0, 80)])
+            self.assertEqual(clash['reason'], '整轮无相容归属')
+            nowhere = apply('结-轮无', 'settle', '轮-无', ts(9, 4), ok=False,
+                            tickets=[ticket('票-无着', 9, 1, 50)])
+            self.assertEqual(nowhere['reason'], '票无封存候选箱：票-无着')
+            again = apply('结-轮票', 'settle', '轮-票', ts(9, 5), ok=False,
+                          tickets=[ticket('票-110', 8, 10, 110)])
+            self.assertEqual(again['reason'], '复秤票已入他轮结算：票-110')
+            reused = apply('结-轮箱', 'settle', '轮-箱', ts(9, 6), ok=False,
+                           tickets=[ticket('票-新', 8, 10, 111)])
+            self.assertEqual(reused['reason'], '候选箱已入他轮结算：箱甲、箱乙')
+            # 当班确认到组：丙按箱 +5，甲乙按组 +30，单箱归属未定。
+            account = report(store)['差额账']
+            self.assertEqual(account['按箱'], {'箱丙': 5})
+            self.assertEqual(account['按组'],
+                             [{'round': '轮-甲乙丙', 'boxes': ['箱甲', '箱乙'], 'grams': 30}])
+            self.assertEqual(account['生效合计'], 35)
+            self.assertEqual(account['待核票'], [{'round': '轮-交界', 'ticket': '票-交界'}])
+            # 下一班提交留存的磅单凭证，确认 110 克那张属于甲。
+            proof_event = {'id': '证-110归甲', 'kind': 'settle_proof', 'object': '轮-甲乙丙',
+                           'expect': versions['轮-甲乙丙'], 'at': ts(9, 10),
+                           'data': {'ticket': '票-110', 'container': '箱甲', 'evidence': '留存磅单-110'}}
+            proof = store.apply(proof_event)
+            self.assertTrue(proof['ok'], proof)
+            versions['轮-甲乙丙'] = proof['version']
+            self.assertEqual(proof['cleared'], ['轮-甲乙丙/入账1'])
+            self.assertEqual(proof['kept'], ['轮-甲乙丙/入账2'])
+            self.assertEqual(proof['created'], [
+                {'booking': '轮-甲乙丙/入账3', 'scope': '箱', 'tickets': ['票-110'],
+                 'boxes': ['箱甲'], 'grams': 10},
+                {'booking': '轮-甲乙丙/入账4', 'scope': '箱', 'tickets': ['票-120'],
+                 'boxes': ['箱乙'], 'grams': 20}])
+            self.assertEqual((proof['booked_total'], proof['pending'], proof['state']), (35, [], '办结'))
+            # 另一份申请试图把 120 克票也指给甲：退回，已生效差额照旧。
+            rejected = store.apply({'id': '证-120归甲', 'kind': 'settle_proof', 'object': '轮-甲乙丙',
+                                    'expect': versions['轮-甲乙丙'], 'at': ts(9, 15),
+                                    'data': {'ticket': '票-120', 'container': '箱甲',
+                                             'evidence': '另一份申请'}})
+            self.assertFalse(rejected['ok'])
+            self.assertEqual(rejected['reason'], '补证与已生效入账冲突')
+        with Store(self.path) as reopened:
+            # 重复提交成功的补证拿回原回执。
+            self.assertEqual(reopened.apply(proof_event), proof)
+            # 原有单笔称重与封存更正仍按原入口办理。
+            late = reopened.apply({'id': '称甲迟', 'kind': 'weigh', 'object': '称甲迟', 'expect': 0,
+                                   'at': ts(9, 30),
+                                   'data': {'category': '纸类', 'container': '箱甲',
+                                            'container_generation': 1, 'measured_at': ts(8, 9),
+                                            'grams': 105, 'correction': '更甲',
+                                            'reason': '复核旧箱原始称重条', 'responsible': '值班乙',
+                                            'evidence': '称重条-甲迟'}})
+            self.assertEqual((late['state'], late['delta']), ('封存迟到', 5))
+            data = report(reopened)
+            account = data['差额账']
+            self.assertEqual(account['按箱'], {'箱甲': 10, '箱乙': 20, '箱丙': 5})
+            self.assertEqual(account['按组'], [])
+            self.assertEqual(account['生效合计'], 35)
+            self.assertEqual(account['待核票'], [{'round': '轮-交界', 'ticket': '票-交界'}])
+            bookings = index(data['差额入账'])
+            # 组款拆到单箱时已结清，原入账依据保留，不重复增加 30 克。
+            self.assertEqual(bookings['轮-甲乙丙/入账1']['state'], '结清')
+            self.assertEqual(bookings['轮-甲乙丙/入账1']['grams'], 30)
+            self.assertEqual(bookings['轮-甲乙丙/入账1']['cleared_by'], '证-110归甲')
+            self.assertEqual({box for item in data['差额入账'] for box in item['boxes']},
+                             {'箱甲', '箱乙', '箱丙'})
+            rounds = index(data['结算轮'])
+            self.assertEqual(rounds['轮-甲乙丙']['state'], '办结')
+            self.assertEqual(rounds['轮-甲乙丙']['tickets'][0]['candidates'], ['箱甲'])
+            self.assertEqual(rounds['轮-交界']['state'], '在办')
+            # 原封存凭证及 98 克实物明细继续可查，复秤差额只进差额账。
+            boxes = index(data['容器'])
+            self.assertEqual((boxes['箱乙']['sealed']['grams'],
+                              boxes['箱乙']['sealed']['ledger_grams']), (100, 98))
+            self.assertEqual(boxes['箱乙']['manifest'][0]['grams'], 98)
+            self.assertEqual(boxes['箱乙']['grams'], 98)
+            settled = {'结-轮1', '结-轮2', '证-110归甲', '证-120归甲'}
+            self.assertFalse({row['event'] for row in data['实物分录']} & settled)
+            corrections = data['封存更正']
+            self.assertEqual(len(corrections), 1)
+            self.assertEqual((corrections[0]['container'], corrections[0]['delta'],
+                              corrections[0]['baseline']), ('箱甲', 5, 100))
+            self.assertConserved(data)
+            self.assertTrue(reopened.audit()['ok'])
+
     def test_demo_help_and_replay_detects_projection_difference(self):
         for domain in ('intake', 'convey', 'station', 'demo', 'report', 'audit'):
             self.assertIn('SQLite 数据库路径', cli(domain, '--help'))

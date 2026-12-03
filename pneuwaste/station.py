@@ -1,4 +1,4 @@
-"""中央站接收、压实、换箱和封存称重更正。"""
+"""中央站接收、压实、换箱、封存称重更正与封存后复秤差额结算。"""
 
 from . import ledger
 from .store import instant, integer, require, text
@@ -229,6 +229,220 @@ def weigh(ctx):
             'container': box['id'], 'container_generation': box['generation']}
 
 
+GRANULARITY = '箱级唯一归属差额与组级确定净额入账'
+
+
+def assign_all(order, cand):
+    """增广路匹配：每张票落到一代箱、每代箱至多用一次；无法全部分配时返回 None。"""
+    owner = {}
+
+    def augment(ticket, seen):
+        for box in cand.get(ticket, ()):
+            if box in seen:
+                continue
+            seen.add(box)
+            if box not in owner or augment(owner[box], seen):
+                owner[box] = ticket
+                return True
+        return False
+
+    for ticket in order:
+        if not augment(ticket, set()):
+            return None
+    return {ticket: box for box, ticket in owner.items()}
+
+
+def plan_bookings(tickets, boxes, message):
+    """在已固定的候选上计算本轮入账项与待核票。
+
+    每种相容解释里每张票落一代箱、每代箱至多用一次，漏交的票不视为零克。
+    唯一归属的票按箱入账；一组票占用的箱集合与组内净差额都确定时按组入账；
+    其余票留待补证，不为它们假定归属。
+    """
+    cand = {index: list(ticket['candidates']) for index, ticket in enumerate(tickets)}
+    require(assign_all(list(cand), cand) is not None, message)
+    possible = {}
+    for index, options in cand.items():
+        others = [other for other in cand if other != index]
+        possible[index] = [box for box in options if assign_all(
+            others, {other: [rest for rest in cand[other] if rest != box]
+                     for other in others}) is not None]
+    root = {}
+
+    def find(node):
+        root.setdefault(node, node)
+        while root[node] != node:
+            root[node] = root[root[node]]
+            node = root[node]
+        return node
+
+    for index, options in possible.items():
+        for box in options:
+            left, right = find(('票', index)), find(('箱', box))
+            if left != right:
+                root[left] = right
+    groups = {}
+    for index, options in possible.items():
+        group = groups.setdefault(find(('票', index)), {'票': [], '箱': set()})
+        group['票'].append(index)
+        group['箱'].update(options)
+    items, pending = [], []
+    for key in sorted(groups, key=lambda ident: min(groups[ident]['票'])):
+        group = groups[key]
+        occupied = sorted(group['箱'], key=lambda box: (boxes[box]['generation'], box))
+        numbers = [tickets[index]['number'] for index in group['票']]
+        if len(group['票']) == 1 and len(occupied) == 1:
+            only = group['票'][0]
+            items.append({'scope': '箱', 'tickets': numbers, 'boxes': occupied,
+                          'grams': tickets[only]['grams'] - boxes[occupied[0]]['baseline']})
+        elif len(group['票']) == len(occupied):
+            items.append({'scope': '组', 'tickets': sorted(numbers), 'boxes': occupied,
+                          'grams': sum(tickets[index]['grams'] for index in group['票']) -
+                                   sum(boxes[box]['baseline'] for box in occupied)})
+        else:
+            pending.extend(numbers)
+    return items, sorted(pending)
+
+
+def basis_for(item):
+    if item['scope'] == '箱':
+        return f"票{item['tickets'][0]}在本轮唯一归属{item['boxes'][0]}"
+    return f"票{'、'.join(item['tickets'])}占用箱组{'、'.join(item['boxes'])}，组内净差额确定，单箱归属待核"
+
+
+def create_booking(ctx, seq, item, boxes, basis):
+    bid = f"{ctx.key}/入账{seq}"
+    ctx.create(bid, '差额入账', round=ctx.key, scope=item['scope'], tickets=item['tickets'],
+               boxes=item['boxes'],
+               generations={box: boxes[box]['generation'] for box in item['boxes']},
+               baselines={box: boxes[box]['baseline'] for box in item['boxes']},
+               grams=item['grams'], state='生效', basis=basis)
+    return {'booking': bid, **item}
+
+
+def settle(ctx):
+    raw = ctx.data['tickets']
+    require(isinstance(raw, list) and raw, '本轮须至少一张复秤票')
+    prior = ctx.all('结算轮')
+    settled_numbers = {ticket['number'] for obj in prior for ticket in obj['tickets']}
+    settled_boxes = {box for obj in prior for box in obj['boxes']}
+    registered = instant(ctx.event['at'])
+    known_boxes = ctx.all('容器')
+    tickets = []
+    for entry in raw:
+        require(isinstance(entry, dict), '复秤票须为对象')
+        number = text(entry['number'], '票号')
+        require(all(number != ticket['number'] for ticket in tickets), '本轮票号重复：' + number)
+        require(number not in settled_numbers, '复秤票已入他轮结算：' + number)
+        category = text(entry['category'], '票类别')
+        measured = instant(entry['measured_at'])
+        require(measured <= registered, '称量时刻晚于登记时刻')
+        grams = integer(entry['grams'], '复秤克数')
+        evidence = text(entry['evidence'], '票来源凭证')
+        container = entry.get('container')
+        generation = entry.get('container_generation')
+        if container is not None:
+            text(container, '票附箱号')
+        if generation is not None:
+            integer(generation, '票附代次', 1)
+        candidates = [box for box in known_boxes
+                      if box['category'] == category and box['state'] == '封存' and
+                      (container is None or box['id'] == container) and
+                      (generation is None or box['generation'] == generation) and
+                      instant(box['opened_at']) <= measured <= instant(box['sealed_at'])]
+        candidates.sort(key=lambda box: (instant(box['opened_at']), box['id']))
+        require(candidates, '票无封存候选箱：' + number)
+        reused = [box['id'] for box in candidates if box['id'] in settled_boxes]
+        require(not reused, '候选箱已入他轮结算：' + '、'.join(reused))
+        tickets.append({'number': number, 'category': category, 'measured_at': entry['measured_at'],
+                        'grams': grams, 'evidence_ref': evidence, 'container': container,
+                        'generation': generation, 'candidates': [box['id'] for box in candidates]})
+    boxes = {}
+    for ticket in tickets:
+        for bid in ticket['candidates']:
+            if bid not in boxes:
+                box = ctx.get(bid, '容器')
+                boxes[bid] = {'generation': box['generation'], 'baseline': box['sealed']['grams'],
+                              'sealed_at': box['sealed_at'], 'seal_evidence': box['evidence']}
+    items, pending = plan_bookings(tickets, boxes, '整轮无相容归属')
+    bookings = [create_booking(ctx, seq, item, boxes, basis_for(item))
+                for seq, item in enumerate(items, 1)]
+    state = '办结' if not pending else '在办'
+    ctx.create(ctx.key, '结算轮', granularity=GRANULARITY, tickets=tickets, boxes=boxes,
+               bookings=[item['booking'] for item in bookings], booking_seq=len(bookings),
+               pending=pending, proofs=[], state=state)
+    return {'round': ctx.key, 'granularity': GRANULARITY, 'bookings': bookings, 'pending': pending,
+            'booked_total': sum(item['grams'] for item in items), 'state': state}
+
+
+def settle_proof(ctx):
+    round_obj = ctx.get(ctx.key, '结算轮')
+    number = text(ctx.data['ticket'], '补证票号')
+    evidence = text(ctx.data['evidence'], '补证凭证')
+    container = ctx.data.get('container')
+    generation = ctx.data.get('container_generation')
+    require(container is not None or generation is not None, '补证须附箱号或代次')
+    if container is not None:
+        text(container, '补证箱号')
+    if generation is not None:
+        integer(generation, '补证代次', 1)
+    tickets = [dict(ticket) for ticket in round_obj['tickets']]
+    index = next((i for i, ticket in enumerate(tickets) if ticket['number'] == number), None)
+    require(index is not None, '票不在本轮：' + number)
+    boxes = round_obj['boxes']
+    current = tickets[index]['candidates']
+    shrunk = [box for box in current if (container is None or box == container) and
+              (generation is None or boxes[box]['generation'] == generation)]
+    require(shrunk, '补证与已固定候选不符')
+    require(len(shrunk) < len(current), '补证未缩小候选')
+    effective = [ctx.get(bid, '差额入账') for bid in round_obj['bookings']]
+    effective = [booking for booking in effective if booking['state'] == '生效']
+    for old in effective:
+        if old['scope'] == '箱' and old['tickets'] == [number]:
+            require(old['boxes'][0] in shrunk, '补证与已生效入账冲突')
+    tickets[index]['candidates'] = shrunk
+    items, pending = plan_bookings(tickets, boxes, '补证后无相容归属')
+    remaining = list(items)
+    kept, cleared, created = [], [], []
+    seq = round_obj['booking_seq']
+    for old in effective:
+        hit = next((item for item in remaining if item['scope'] == old['scope'] and
+                    item['tickets'] == old['tickets'] and item['boxes'] == old['boxes'] and
+                    item['grams'] == old['grams']), None)
+        if hit is not None:
+            remaining.remove(hit)
+            kept.append(old['id'])
+            continue
+        require(old['scope'] == '组', '补证与已生效入账冲突')
+        covering = [item for item in remaining if set(item['tickets']) <= set(old['tickets'])]
+        require(sorted(no for item in covering for no in item['tickets']) == sorted(old['tickets']) and
+                sorted({box for item in covering for box in item['boxes']}) == sorted(old['boxes']) and
+                sum(item['grams'] for item in covering) == old['grams'], '补证后入账无法结清')
+        for item in covering:
+            remaining.remove(item)
+        ctx.update(old, state='结清', cleared_by=ctx.id)
+        cleared.append(old['id'])
+        for item in covering:
+            seq += 1
+            created.append(create_booking(ctx, seq, item, boxes, '补证拆分：' + basis_for(item)))
+    for item in remaining:
+        seq += 1
+        created.append(create_booking(ctx, seq, item, boxes, '补证后确定：' + basis_for(item)))
+    proofs = [*round_obj['proofs'], {'ticket': number, 'container': container,
+                                     'generation': generation, 'evidence_ref': evidence,
+                                     'event': ctx.id}]
+    state = '办结' if not pending else '在办'
+    ctx.update(round_obj, tickets=tickets,
+               bookings=[*round_obj['bookings'], *(item['booking'] for item in created)],
+               booking_seq=seq, pending=pending, proofs=proofs, state=state)
+    total = sum(ctx.get(bid, '差额入账')['grams'] for bid in kept)
+    total += sum(item['grams'] for item in created)
+    return {'round': ctx.key, 'ticket': number, 'candidates': shrunk, 'kept': kept,
+            'cleared': cleared, 'created': created, 'pending': pending,
+            'booked_total': total, 'state': state}
+
+
 HANDLERS = {'separator': separator, 'press': press, 'stage': stage, 'arrive': arrive,
             'place_pending': place_pending, 'compact': compact, 'container': container,
-            'load': load, 'swap': swap, 'weigh': weigh}
+            'load': load, 'swap': swap, 'weigh': weigh, 'settle': settle,
+            'settle_proof': settle_proof}

@@ -38,8 +38,19 @@ def report(store):
         boxes = [{**box, 'occupied': ledger.used(ctx, box['id']),
                   'grams': sum(item['grams'] for item in ledger.holdings(ctx, 'place', box['id']))}
                  for box in objects if box['kind'] == '容器']
+        rounds = [obj for obj in objects if obj['kind'] == '结算轮']
+        bookings = [obj for obj in objects if obj['kind'] == '差额入账']
+        effective = [item for item in bookings if item['state'] == '生效']
+        differences = {'生效合计': sum(item['grams'] for item in effective),
+                       '按箱': {item['boxes'][0]: item['grams']
+                               for item in effective if item['scope'] == '箱'},
+                       '按组': [{'round': item['round'], 'boxes': item['boxes'], 'grams': item['grams']}
+                               for item in effective if item['scope'] == '组'],
+                       '待核票': [{'round': obj['id'], 'ticket': number}
+                                 for obj in rounds for number in obj['pending']]}
         return {'批次': batches, '暂存位': stages, '容器': boxes, '事件': events, '对象': objects,
                 '预留': [dict(row) for row in store.db.execute('SELECT * FROM reservations ORDER BY cycle')],
                 '设备占用': [dict(row) for row in store.db.execute('SELECT * FROM locks ORDER BY resource')],
                 '实物分录': [dict(row) for row in store.db.execute('SELECT * FROM movements ORDER BY seq')],
-                '封存更正': [obj for obj in objects if obj['kind'] == '封存更正单']}
+                '封存更正': [obj for obj in objects if obj['kind'] == '封存更正单'],
+                '结算轮': rounds, '差额入账': bookings, '差额账': differences}
